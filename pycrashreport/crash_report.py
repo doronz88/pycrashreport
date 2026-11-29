@@ -13,6 +13,7 @@ from functools import cached_property
 from io import StringIO
 from typing import (
     Any,
+    Callable,
     ClassVar,
     IO,
     Iterable,
@@ -21,6 +22,7 @@ from typing import (
     Mapping,
     Optional,
     Tuple,
+    TypeVar,
     Union,
 )
 
@@ -31,6 +33,7 @@ from apple_symbols import (
     UserlandSymbolSource,
     find_device_support_symbols,
 )
+from apple_symbols.remote import RemoteQuery
 from rich.console import Console
 from rich.text import Text
 
@@ -40,6 +43,7 @@ from pycrashreport.symbols import KernelSymbolChain, UserlandSymbolChain
 
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 #: URL of the symbolicator server every report asks for symbols, unless told otherwise
 SERVER_ENVVAR = "PYCRASHREPORT_SERVER"
@@ -569,22 +573,63 @@ class CrashReportBase:
             return None
         return _server.connect(self.symbol_server)
 
+    #: The userland and the kernel symbols of the symbolicator server, for the frames last read
+    _server_symbols: Tuple[
+        Optional[UserlandSymbolSource], Optional[KernelSymbolSource]
+    ] = (None, None)
+    #: Whether frames are read only for the server's symbols to note what they are asked
+    _noting = False
+
     @cached_property
     def _userland_symbols(self) -> Optional[UserlandSymbolSource]:
         """What names userland frames: the symbolicator server first, then this host."""
-        sources: List[UserlandSymbolSource] = []
-        client = self._symbol_client
-        if client is not None and self.product_type and self.build_version:
-            remote = _server.userland_symbols(
-                client, self.product_type, self.build_version
-            )
-            if remote is not None:
-                sources.append(remote)
+        remote = self._server_symbols[0]
+        if self._noting:
+            return remote
+        sources: List[UserlandSymbolSource] = [] if remote is None else [remote]
         if self.device_support_symbols is not None:
             sources.append(self.device_support_symbols)
         if len(sources) > 1:
             return UserlandSymbolChain(sources)
         return sources[0] if sources else None
+
+    def _set_server_symbols(
+        self,
+        userland: Optional[UserlandSymbolSource],
+        kernel: Optional[KernelSymbolSource],
+        noting: bool = False,
+    ) -> None:
+        self._server_symbols = (userland, kernel)
+        self._noting = noting
+        # what names frames is made of them
+        for name in (
+            "_userland_symbols",
+            "_kernel_symbol_source",
+            "_kernel_images_by_address",
+        ):
+            self.__dict__.pop(name, None)
+
+    def _server_query(self, client: Any) -> RemoteQuery:
+        """What asks the symbolicator server for the names of the frames of the report."""
+        return RemoteQuery(client, self.product_type, self.build_version)
+
+    def _named(self, read: Callable[[], _T]) -> _T:
+        """Read frames with ``read``, asking a symbolicator server for all their names at once.
+
+        The frames are read twice then: once with symbols which only note what they are asked,
+        which the server is asked for in one request, and once to name them with its answer.
+        """
+        client = self._symbol_client
+        if client is not None:
+            query = self._server_query(client)
+            symbols: tuple = (None, None)
+            self._set_server_symbols(query.userland, query.kernel, noting=True)
+            try:
+                read()
+                symbols = _server.fetch(query)
+            finally:
+                self._set_server_symbols(*symbols)
+        return read()
 
     def _symbolicate_user_frame(
         self, image: SymbolImage, offset: int, innermost: bool
@@ -737,6 +782,11 @@ class UserModeCrashReport(CrashReportBase):
         """Every thread of the process, with its call stack. Empty for a report in the text format."""
         if not self._is_json:
             return []
+        # read on its own, before the stacks of the other threads are
+        faulting_frames = self.frames
+        return self._named(lambda: self._read_threads(faulting_frames))
+
+    def _read_threads(self, faulting_frames: List[Frame]) -> List[CrashThread]:
         return [
             CrashThread(
                 index=index,
@@ -746,7 +796,7 @@ class UserModeCrashReport(CrashReportBase):
                 crashed=bool(thread.get("triggered")),
                 # the stack of the faulting thread is `frames`, and is not read twice
                 frames=(
-                    self.frames
+                    faulting_frames
                     if index == self.faulting_thread
                     else self._json_frames(thread)
                 ),
@@ -818,7 +868,8 @@ class UserModeCrashReport(CrashReportBase):
     def frames(self) -> List[Frame]:
         result = []
         if self._is_json:
-            return self._json_frames(self._data["threads"][self.faulting_thread])
+            thread = self._data["threads"][self.faulting_thread]
+            return self._named(lambda: self._json_frames(thread))
         else:
             for line in self._text_section(f"Thread {self.faulting_thread} Crashed:"):
                 splitted = line.split()
@@ -998,22 +1049,10 @@ class StackshotReportBase(ProcessesReport):
     @cached_property
     def _kernel_symbol_source(self) -> Optional[KernelSymbolSource]:
         """What names kernel frames: the symbolicator server first, then this host."""
-        sources: List[KernelSymbolSource] = []
-        client = self._symbol_client
-        if client is not None:
-            remote = None
-            if self.kernelcache_uuid is not None:
-                remote = _server.kernel_symbols(client, self.kernelcache_uuid)
-            elif self.product_type and self.build_version:
-                # a stackshot does not tell its kernelcache, only its kernel images
-                remote = _server.kernel_symbols_of_build(
-                    client,
-                    self.product_type,
-                    self.build_version,
-                    self._kernel_image_uuids,
-                )
-            if remote is not None:
-                sources.append(remote)
+        remote = self._server_symbols[1]
+        if self._noting:
+            return remote
+        sources: List[KernelSymbolSource] = [] if remote is None else [remote]
         if self.kernel_symbols is not None:
             sources.append(self.kernel_symbols)
         if len(sources) > 1:
@@ -1028,14 +1067,12 @@ class StackshotReportBase(ProcessesReport):
                 return image[0].lower()
         return None
 
-    @property
-    def _kernel_image_uuids(self) -> List[str]:
-        """UUID of every kernel image the report tells."""
-        return [
-            image[0]
-            for image in self._report_field("binaryImages") or []
-            if image[2] in IMAGE_KINDS_KERNEL
-        ]
+    def _server_query(self, client: Any) -> RemoteQuery:
+        # a stackshot does not tell its kernelcache: the server takes the one of the build
+        # which holds the kernel images of its frames
+        return RemoteQuery(
+            client, self.product_type, self.build_version, self.kernelcache_uuid
+        )
 
     def _report_field(self, name: str) -> Any:
         if self._is_json and isinstance(self._data, dict):
@@ -1205,6 +1242,9 @@ class StackshotReportBase(ProcessesReport):
     @cached_property
     def processes(self) -> List[StackshotProcess]:
         """Every process the report holds, with the call stack of each of its threads."""
+        return self._named(self._read_processes)
+
+    def _read_processes(self) -> List[StackshotProcess]:
         result = []
         for pid, process in (self._report_field("processByPid") or {}).items():
             stackshot_process = StackshotProcess(
@@ -1480,6 +1520,9 @@ class KernelModeCrashReport(StackshotReportBase):
     @cached_property
     def register_frames(self) -> List[Tuple[str, StackshotFrame]]:
         """Where ``pc`` and ``lr`` of `registers` point, of the ones the kernel symbols name."""
+        return self._named(self._read_register_frames)
+
+    def _read_register_frames(self) -> List[Tuple[str, StackshotFrame]]:
         values = {register.name: register.value for register in self.registers}
         result = []
         for name in ("pc", "lr"):
@@ -1942,6 +1985,9 @@ class SpindumpCrashReport(ProcessesReport):
     @cached_property
     def processes(self) -> List[SpindumpProcess]:
         """Every process the report holds, with the call tree of its samples."""
+        return self._named(self._read_processes)
+
+    def _read_processes(self) -> List[SpindumpProcess]:
         result = []
         for lines in self._sections[1:]:
             match = self._PROCESS.match(lines[0])

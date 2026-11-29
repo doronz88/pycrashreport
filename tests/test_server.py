@@ -6,8 +6,12 @@ import pytest
 from apple_symbols import DeviceSupportSymbols, KernelSymbols
 from apple_symbols.testing import build_fileset, build_macho
 from symbolicator_server.client import SymbolicatorClient
-from symbolicator_server.exceptions import ServerUnreachableError
+from symbolicator_server.exceptions import (
+    IncompatibleServerError,
+    ServerUnreachableError,
+)
 from symbolicator_server.models import (
+    FoundFunctions,
     FunctionSymbol,
     ImageInfo,
     Kernelcache,
@@ -52,6 +56,12 @@ HIGH_BIT = 1 << 63
 
 class FakeServer:
     """A server holding one build, of which it names `bar` and `panic` but neither `foo` nor the kext."""
+
+    def __init__(self) -> None:
+        #: what the server was asked for the functions of, in the order it was
+        self.asked: list = []
+        #: whether the server has the route which names what a report asks at once
+        self.finds_functions = True
 
     def find_dscs(self, device: str, build: str) -> list:
         if (device, build) != ("iPhone17,3", "23E246"):
@@ -114,6 +124,86 @@ class FakeServer:
     def image_symbols(
         self, uuid: str, dsc: Optional[str] = None, kernelcache: Optional[str] = None
     ) -> Optional[list]:
+        self.asked.append("image_symbols")
+        return self._functions(uuid)
+
+    def find_functions(
+        self,
+        device: Optional[str] = None,
+        build: Optional[str] = None,
+        images: Optional[dict] = None,
+        shared_cache_offsets: Optional[list] = None,
+        shared_cache_addresses: Optional[list] = None,
+        kernelcache: Optional[str] = None,
+        kernel_images: Optional[dict] = None,
+        kernel_addresses: Optional[list] = None,
+    ) -> FoundFunctions:
+        """What the server answers from what it holds, as its ``POST /functions`` does."""
+        if not self.finds_functions:
+            raise IncompatibleServerError(SERVER, "/functions", None, "1.0")
+        self.asked.append("find_functions")
+
+        def function(info: ImageInfo, address: int) -> Optional[list]:
+            for found in self._functions(info.uuid) or []:
+                if found.start <= address < found.end:
+                    return list(found)
+            return None
+
+        def located(infos: list, address: int) -> Optional[list]:
+            for info in infos:
+                if info.text_start <= address < info.text_end:
+                    return [info.uuid, function(info, address)]
+            return None
+
+        def by_image(infos: list, asked: Optional[dict]) -> dict:
+            held = {info.uuid.lower(): info for info in infos}
+            return {
+                uuid: [function(held[uuid], held[uuid].text_start + o) for o in offsets]
+                for uuid, offsets in (asked or {}).items()
+                if uuid in held
+            }
+
+        def image_infos(infos: list, *more: str) -> dict:
+            return {i.uuid: [i.path, i.text_start, i.text_end, *more] for i in infos}
+
+        dsc = None
+        caches = self.find_dscs(device or "", build or "")
+        if caches:
+            infos = self.dsc_images(caches[0].uuid) or []
+            start = caches[0].shared_region_start
+            dsc = {
+                "start": start,
+                "functions": by_image(infos, images),
+                "offsets": [
+                    located(infos, start + o) for o in shared_cache_offsets or []
+                ],
+                "addresses": [
+                    located(infos, address) for address in shared_cache_addresses or []
+                ],
+                "images": image_infos(infos, caches[0].uuid),
+            }
+
+        found_kernelcache = None
+        candidates = (
+            [kernelcache]
+            if kernelcache
+            else [k.uuid for k in self.find_kernelcaches(device or "", build or "")]
+        )
+        for candidate in candidates:
+            infos = self.kernelcache_images(candidate) or []
+            held = {info.uuid.lower() for info in infos}
+            if infos and (kernelcache or held & set(kernel_images or {})):
+                found_kernelcache = {
+                    "uuid": candidate,
+                    "functions": by_image(infos, kernel_images),
+                    "addresses": [
+                        located(infos, address) for address in kernel_addresses or []
+                    ],
+                    "images": image_infos(infos),
+                }
+        return FoundFunctions.from_dict({"dsc": dsc, "kernelcache": found_kernelcache})
+
+    def _functions(self, uuid: str) -> Optional[list]:
         if uuid.lower() == LIBFOO_UUID:
             return [
                 FunctionSymbol(LIBFOO_VMADDR + 0x100, LIBFOO_VMADDR + 0x200, None),
@@ -130,11 +220,16 @@ class FakeServer:
         return None
 
 
+@pytest.fixture
+def fake_server() -> FakeServer:
+    return FakeServer()
+
+
 @pytest.fixture(autouse=True)
-def server(monkeypatch: pytest.MonkeyPatch) -> list:
+def server(monkeypatch: pytest.MonkeyPatch, fake_server: FakeServer) -> list:
     """Answer for the server at `SERVER`, and list the URLs which got connected to."""
     connected = []
-    fake = FakeServer()
+    fake = fake_server
 
     def connect(url: str) -> SymbolicatorClient:
         connected.append(url)
@@ -147,6 +242,7 @@ def server(monkeypatch: pytest.MonkeyPatch) -> list:
             "find_kernelcaches",
             "kernelcache_images",
             "image_symbols",
+            "find_functions",
         ):
             monkeypatch.setattr(client, name, getattr(fake, name))
         return client
@@ -322,6 +418,10 @@ def test_server_does_not_take_another_image_for_a_kernelcache(
 ):
     report = panic(KERNEL_UUID.replace("-", ""))
     report.kernel_symbols = kernel_symbols
+    # the server is asked once frames are read
+    assert named(report.panicked_thread_frames[:1]) == [
+        ("com.apple.kernel", "panic", 0x10)
+    ]
     assert report._kernel_symbol_source is kernel_symbols
     assert [KERNEL_UUID in message for message in caplog.messages] == [True]
 
@@ -349,6 +449,25 @@ def test_server_tells_a_report_whose_kernelcache_it_does_not_hold(
         f"{SERVER} holds no kernelcache of iPhone17,3 (23E246) with the kernel images of "
         f"the report, scan its IPSW to name kernel frames with it"
     ]
+
+
+def test_server_is_asked_for_the_names_of_a_report_at_once(fake_server: FakeServer):
+    report = panic()
+    assert named(report.panicked_thread_frames[:1]) == [
+        ("com.apple.kernel", "_remote_panic", 0x10)
+    ]
+    # the userland and the kernel frames of every thread in one request: no list of images,
+    # and no image on its own
+    assert fake_server.asked == ["find_functions"]
+
+
+def test_server_too_old_to_name_a_report_at_once_fails_reading_frames(
+    fake_server: FakeServer,
+):
+    fake_server.finds_functions = False
+    report = panic()
+    with pytest.raises(SymbolServerError, match="of /functions"):
+        _ = report.panicked_thread_frames
 
 
 def test_server_which_cannot_be_reached_fails_reading_frames():
