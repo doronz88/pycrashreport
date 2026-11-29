@@ -991,9 +991,137 @@ def test_cli_lists_the_call_tree_of_a_spindump_process(tmp_path: Path):
     result = RUNNER.invoke(app, [str(report_file), "--all"])
     assert "Process: helperd (samples: 1 (20%))" in result.output
 
+    # a report of a resource limit does not tell which threads ran
     result = RUNNER.invoke(app, [str(report_file), "--running"])
-    assert result.exit_code == 2
-    assert "--running applies to panic and stackshot" in result.output
+    assert result.exit_code == 0, result.output
+    assert "samples:" not in result.output
+
+
+SYSTEM_SPINDUMP_TEXT = f"""Date/Time:        2026-11-29 10:49:08.488 +0200
+OS Version:       iPhone OS 27.2 (Build 24B91020)
+Report Version:   73
+
+Data Source:      Stackshots
+Duration:         2.00s
+Steps:            8 (250ms sampling interval)
+
+Hardware model:   iPhone19,4
+
+------------------------------------------------------------
+Heavy format: stacks are sorted by count
+------------------------------------------------------------
+
+
+Process:          food [77]
+UUID:             {DAEMON_UUID.upper()}
+Path:             /usr/libexec/food
+Num samples:      8 (1-8)
+Num threads:      3
+
+  Thread 0x12f3    DispatchQueue "com.apple.main-thread"(1)    8 samples (1-8)    priority 4 (base 4)
+  8  ??? (food + 64) [0x104000040]
+    6  ??? (libfoo.dylib + 516) [0x{LIBFOO_VMADDR + SHARED_CACHE_SLIDE + 0x204:x}]
+     *6  ??? (<{KERNEL_UUID.upper()}> + 272) [0x{KERNEL_VMADDR + KERNEL_SLIDE + TEXT_EXEC + 0x110:x}]
+    2  ??? (libfoo.dylib + 260) [0x{LIBFOO_VMADDR + SHARED_CACHE_SLIDE + 0x104:x}] (running)
+
+  Thread 0x903    Thread name "worker [1]"    8 samples (1-8)    priority 47 (base 47)
+ *8  ??? (<{KEXT_UUID.upper()}> + 384) [0x{KEXT_VMADDR + KERNEL_SLIDE + TEXT_EXEC + 0x180:x}] (blocked by turnstile waiting for launchd [1])
+
+  Thread 0x390f,0x3920    16 samples (1-8)    priority 31 (base 31)
+  16  <truncated backtrace>
+
+  Binary Images:
+           0x104000000 -                ???  food             <{DAEMON_UUID.upper()}>  /usr/libexec/food
+           0x{LIBFOO_VMADDR + SHARED_CACHE_SLIDE:x} -        0x{LIBFOO_VMADDR + SHARED_CACHE_SLIDE + 0xFFF:x}  libfoo.dylib     <{LIBFOO_UUID.upper()}>  /usr/lib/libfoo.dylib
+   *0x{KERNEL_VMADDR + KERNEL_SLIDE + TEXT_EXEC:x} -                ???  ???              <{KERNEL_UUID.upper()}>__TEXT_EXEC
+
+
+Spindump binary format
+tSx5AAAAAAB4nLSdCVxN29/G96mEDKUoc1HIkOZ5FkIqFFE4Go6kUaOETgOhFMoYiShDSJl1zfNM
+  8  ??? (food + 64) [0x104000040]
+"""
+
+
+def test_spindump_of_the_whole_system(
+    symbols: DeviceSupportSymbols, kernel_symbols: KernelSymbols
+):
+    # as sysdiagnose stores it: the text alone, with no metadata line
+    report = get_crash_report_from_buf(SYSTEM_SPINDUMP_TEXT, "spindump-nosymbols.txt")
+    assert isinstance(report, SpindumpCrashReport)
+    assert (report.product_type, report.build_version) == ("iPhone19,4", "24B91020")
+    assert report.__rich__().plain.splitlines() == [
+        "2026-11-29 10:49:08.488000",
+        "spindump-nosymbols.txt",
+        "",
+        "Device: iPhone19,4, iPhone OS 27.2 (Build 24B91020)",
+        "Duration: 2.00s",
+        "Steps: 8 (250ms sampling interval)",
+        "Processes: 1",
+        "\tCall stacks are printed for the processes asked for, by name or pid.",
+    ]
+    report.device_support_symbols = symbols
+    report.kernel_symbols = kernel_symbols
+
+    (food,) = report.processes
+    assert (food.name, food.pid, food.frames) == ("food", 77, [])
+    main, worker, shared = food.threads
+    assert (main.tid, main.queue, main.name, main.details, main.running) == (
+        0x12F3,
+        "com.apple.main-thread",
+        None,
+        ["8 samples (1-8)", "priority 4 (base 4)"],
+        True,
+    )
+    assert (worker.name, worker.running) == ("worker [1]", False)
+    assert (shared.tids, shared.frames[0].note) == (
+        [0x390F, 0x3920],
+        "<truncated backtrace>",
+    )
+    # the samples which follow the text are not read as frames
+    assert [
+        (
+            depth,
+            frame.count,
+            frame.kernel,
+            frame.image,
+            frame.symbol,
+            frame.symbol_offset,
+            frame.state,
+        )
+        for depth, frame in main.walk()
+    ] == [
+        (0, 8, False, "food", None, None, None),
+        (1, 6, False, "libfoo.dylib", "bar", 4, None),
+        (2, 6, True, "com.apple.kernel", "panic", 0x10, None),
+        (1, 2, False, "libfoo.dylib", "foo", 4, "running"),
+    ]
+    (frame,) = worker.frames
+    assert (frame.image, frame.symbol, frame.symbol_offset, frame.state) == (
+        "com.apple.driver.Foo",
+        "Foo_start",
+        0x80,
+        "blocked by turnstile waiting for launchd [1]",
+    )
+
+    assert [thread.tid for thread in report.running_processes[0].threads] == [0x12F3]
+    rendered = crash_report.render_processes(report, ["food"]).plain
+    assert "Process: food (pid 77, samples: 8 (1-8))" in rendered
+    assert "\tThread: tid 0x390f, 0x3920\n" in rendered
+    assert "\t\tQueue: com.apple.main-thread\n" in rendered
+    assert "    6   kernel [com.apple.kernel] " in rendered
+    assert "(foo + 0x4) (running)\n" in rendered
+
+
+def test_spindump_of_the_whole_system_without_symbols():
+    report = get_crash_report_from_buf(SYSTEM_SPINDUMP_TEXT)
+    report.device_support_symbols = None
+    kernel = report.processes[0].threads[0].frames[0].children[0].children[0]
+    assert (kernel.kernel, kernel.image, kernel.image_offset, kernel.symbol) == (
+        True,
+        f"<{KERNEL_UUID.upper()}>",
+        272,
+        None,
+    )
 
 
 def test_user_mode_thread_without_a_call_stack_tells_where_it_resumes(

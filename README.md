@@ -10,6 +10,7 @@ Currently supported crash types:
 - Stackshots (`stacks-*.ips`, as sysdiagnose takes)
 - Spindump reports of a process over a resource limit (`*.diskwrites_resource-*.ips`,
   `*.cpu_resource-*.ips`, `*.wakeups_resource-*.ips`)
+- Spindumps of the whole system (`spindump-nosymbols.txt`, as sysdiagnose takes)
 
 All other crash reports will parse only basic metadata information.
 
@@ -227,6 +228,20 @@ for frame in report.heaviest_stack:
 for process in report.processes:            # also .target_process, .get_process(pid), .find_processes()
     for depth, frame in process.walk():     # or process.frames and frame.children
         print("  " * depth, frame.count, frame.image, hex(frame.address or 0), frame.symbol or frame.note)
+```
+
+A spindump of the whole system, as sysdiagnose takes it (`spindump-nosymbols.txt`), is read the
+same way and holds a call tree for each thread instead. Its kernel frames are named as those of a
+stackshot are, given `--kernelcache` or `--server`, and `--running` prints the threads a sample
+caught on a CPU:
+
+```python
+report = parse_report("/path/to/spindump-nosymbols.txt")
+for process in report.processes:            # also .running_processes
+    for thread in process.threads:
+        print(hex(thread.tid), thread.name, thread.queue, thread.details, thread.running)
+        for depth, frame in thread.walk():
+            print("  " * depth, frame.count, frame.kernel, frame.image, frame.symbol, frame.state)
 ```
 
 `render_processes(report, processes, all_processes, running)` renders what `-p`, `--all` and

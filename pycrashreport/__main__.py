@@ -22,14 +22,15 @@ def main(
         Optional[Path],
         typer.Option(
             help="Kernelcache of the firmware the device ran (as found in its IPSW), to name the "
-            "kernel images of a panic or a stackshot."
+            "kernel images of a panic, a stackshot or a spindump."
         ),
     ] = None,
     kernel_signatures: Annotated[
         Optional[Path],
         typer.Option(
             help="Directory of `ipsw` kernel symbolication signatures (the `kernel` directory of "
-            "https://github.com/blacktop/symbolicator), to name the kernel functions of a panic or a stackshot. "
+            "https://github.com/blacktop/symbolicator), to name the kernel functions of a panic, a stackshot "
+            "or a spindump. "
             "Requires --kernelcache and the `ipsw` tool."
         ),
     ] = None,
@@ -67,7 +68,7 @@ def main(
         typer.Option(
             "--running",
             "-r",
-            help="Print the threads of a panic or a stackshot which were on a CPU.",
+            help="Print the threads of a panic, a stackshot or a spindump which were on a CPU.",
         ),
     ] = False,
 ) -> None:
