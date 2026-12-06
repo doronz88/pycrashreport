@@ -274,6 +274,18 @@ PanicProcess = StackshotProcess
 
 
 @dataclass
+class Recursion:
+    """A stretch of a recursion the report left out of a call stack, keeping only its ends."""
+
+    #: How many of the frames listed come before the ones left out
+    index: int
+    #: How many frames were left out
+    elided: int
+    #: How many levels deep the recursion went
+    depth: int
+
+
+@dataclass
 class CrashThread:
     """A thread of the process of a userland crash report."""
 
@@ -285,8 +297,12 @@ class CrashThread:
     queue: Optional[str] = None
     #: Whether this is the thread which crashed
     crashed: bool = False
-    #: Innermost first
+    #: Innermost first. A deep recursion is listed without its middle, see `recursions`.
     frames: List[Frame] = field(default_factory=list)
+    #: How many frames the call stack had, ``None`` when all of them are listed
+    original_length: Optional[int] = None
+    #: What was left out of `frames`, innermost first
+    recursions: List[Recursion] = field(default_factory=list)
 
     @property
     def description(self) -> str:
@@ -801,9 +817,28 @@ class UserModeCrashReport(CrashReportBase):
                     if index == self.faulting_thread
                     else self._json_frames(thread)
                 ),
+                original_length=thread.get("originalLength"),
+                recursions=self._recursions(thread),
             )
             for index, thread in enumerate(self._data.get("threads") or [])
         ]
+
+    @staticmethod
+    def _recursions(thread: Mapping[str, Any]) -> List[Recursion]:
+        result: List[Recursion] = []
+        elided = 0
+        for info in thread.get("recursionInfoArray") or []:
+            # both ends count frames of the whole stack, the ones left out before them included
+            count = info["coldestElided"] - info["hottestElided"] + 1
+            result.append(
+                Recursion(
+                    index=info["hottestElided"] - elided,
+                    elided=count,
+                    depth=info["depth"],
+                )
+            )
+            elided += count
+        return result
 
     def _json_field(self, name: str) -> Any:
         return self._data.get(name) if self._is_json else None
@@ -838,6 +873,12 @@ class UserModeCrashReport(CrashReportBase):
         if self._is_json:
             return self._data["exception"].get("codes")
         return self._parse_text_field("Exception Codes")
+
+    @property
+    def vm_region_info(self) -> Optional[str]:
+        """Where the address of a memory violation lies among the memory regions of the process,
+        as the report tells it. ``None`` for any other crash, and for a report in the text format."""
+        return self._json_field("vmRegionInfo")
 
     @property
     def termination(self) -> Optional[Mapping[str, Any]]:
@@ -995,6 +1036,8 @@ class UserModeCrashReport(CrashReportBase):
         crashed = next((thread for thread in self.threads if thread.crashed), None)
         if crashed is not None:
             _render_field(text, "Crashed thread", crashed.description)
+        if self.vm_region_info:
+            _render_field(text, "VM Region Info", self.vm_region_info, STYLE_DETAIL)
         if self.application_specific_information:
             text.append("Application Specific Information: ", style=STYLE_LABEL)
             text.append(str(self.application_specific_information), style=STYLE_DETAIL)
@@ -1005,8 +1048,9 @@ class UserModeCrashReport(CrashReportBase):
         text.append("\n")
 
         text.append("Frames:\n", style=STYLE_LABEL)
-        for frame in self.frames:
-            self._render_frame(text, frame)
+        self._render_frames(
+            text, self.frames, crashed.recursions if crashed is not None else []
+        )
 
     def render_threads(self) -> Text:
         """Render the call stack of every thread of the process."""
@@ -1017,9 +1061,25 @@ class UserModeCrashReport(CrashReportBase):
             if thread.crashed:
                 text.append(" (crashed)", style=STYLE_FAILURE)
             text.append("\n")
-            for frame in thread.frames:
-                self._render_frame(text, frame)
+            self._render_frames(text, thread.frames, thread.recursions)
         return text
+
+    def _render_frames(
+        self, text: Text, frames: List[Frame], recursions: List[Recursion]
+    ) -> None:
+        elided = {recursion.index: recursion for recursion in recursions}
+        for index, frame in enumerate(frames):
+            recursion = elided.get(index)
+            if recursion is not None:
+                # the frame right before the ones left out is one of the recursion
+                through = frames[index - 1].symbol if index else None
+                text.append(
+                    f"\t-------- ELIDED {recursion.elided} LEVELS OF RECURSION"
+                    + (f" THROUGH {through}" if through else "")
+                    + f" (RECURSION LEVEL {recursion.depth})\n",
+                    style=STYLE_DETAIL,
+                )
+            self._render_frame(text, frame)
 
     @staticmethod
     def _render_frame(text: Text, frame: Frame) -> None:
