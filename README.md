@@ -70,8 +70,19 @@ Crashed thread: 0, tid 8152, queue com.apple.main-thread
 
 From Python: `report.process_name`, `.pid`, `.process_path`, `.parent_name`, `.parent_pid`,
 `.signal`, `.exception_codes`, `.termination` (as the report gives it), `.termination_reason` (the
-line above) and `.threads`, each with its `tid`, `name`, `queue`, `crashed` and `frames`. A report
-in the older text format has no `threads`.
+line above), `.vm_region_info` (where the address of a memory violation lies among the memory
+regions of the process, printed as `VM Region Info`) and `.threads`, each with its `tid`, `name`,
+`queue`, `crashed` and `frames`. A report in the older text format has no `threads`.
+
+A deep recursion is listed without its middle, as the report holds it. `thread.recursions` tells
+what was left out (`index` among `frames`, `elided`, `depth`), `thread.original_length` how many
+frames the stack had, and the call stack printed marks the place:
+
+```
+	[/private/tmp/*/rectwo] 0x104d88000 + 0x454 (inner + 0x44)
+	-------- ELIDED 1994 LEVELS OF RECURSION THROUGH inner (RECURSION LEVEL 2000)
+	[/private/tmp/*/rectwo] 0x104d88000 + 0x454 (inner + 0x44)
+```
 
 A thread the report gives no call stack of has nothing to unwind: an idle worker of a dispatch
 queue, for one, is parked in the kernel. It gets where it would resume as its only frame

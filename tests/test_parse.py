@@ -12,6 +12,7 @@ from pycrashreport.crash_report import (
     CrashReportBase,
     Frame,
     KernelModeCrashReport,
+    Recursion,
     Register,
     UserModeCrashReport,
     get_crash_report_from_buf,
@@ -775,3 +776,61 @@ def test_user_mode_text_format_has_no_threads():
     assert crash_report.threads == []
     assert crash_report.signal is None and crash_report.termination is None
     assert crash_report.process_name == "kaki [12225]"
+
+
+def test_user_mode_recursion_left_out_of_the_call_stack():
+    # outer() calling itself 3000 times, then inner() 2000 times, then abort()
+    crash_report = parse_report(
+        REPORTS / "user_mode_crash_report_macos27_recursion.ips"
+    )
+    (thread,) = crash_report.threads
+    assert len(thread.frames) == 19
+    assert thread.original_length == 5008
+    assert thread.recursions == [
+        Recursion(index=7, elided=1994, depth=2000),
+        Recursion(index=14, elided=2994, depth=3000),
+    ]
+    assert len(thread.frames) + 1994 + 2994 == 5007
+
+    for rendered in (crash_report.__rich__(), crash_report.render_threads()):
+        lines = rendered.plain.splitlines()
+        first = lines.index(
+            "\t-------- ELIDED 1994 LEVELS OF RECURSION THROUGH inner (RECURSION LEVEL 2000)"
+        )
+        second = lines.index(
+            "\t-------- ELIDED 2994 LEVELS OF RECURSION THROUGH outer (RECURSION LEVEL 3000)"
+        )
+        assert second - first == 8
+        assert lines[first - 1].endswith("(inner + 0x44)")
+        assert lines[first + 1].endswith("(inner + 0x44)")
+        assert lines[second - 1].endswith("(outer + 0x58)")
+
+
+def test_user_mode_call_stack_listed_whole_has_no_recursions():
+    crash_report = parse_report(
+        REPORTS / "user_mode_crash_report_monterey_non_symbolicated.ips"
+    )
+    (thread,) = crash_report.threads
+    assert thread.original_length is None and thread.recursions == []
+    assert "RECURSION" not in crash_report.__rich__().plain
+
+
+def test_user_mode_memory_violation_tells_the_vm_region():
+    crash_report = parse_report(
+        REPORTS / "user_mode_crash_report_monterey_non_symbolicated.ips"
+    )
+    assert crash_report.vm_region_info.startswith("0 is not in any region.")
+    lines = crash_report.__rich__().plain.splitlines()
+    start = lines.index(
+        "VM Region Info: 0 is not in any region.  Bytes before following region: 4387598336"
+    )
+    assert lines[start + 3] == "--->  "
+    assert lines[start + 4].endswith("SM=COW  /bin/sleep")
+
+
+def test_user_mode_crash_which_is_no_memory_violation_has_no_vm_region():
+    crash_report = parse_report(
+        REPORTS / "user_mode_crash_report_macos27_recursion.ips"
+    )
+    assert crash_report.vm_region_info is None
+    assert "VM Region Info" not in crash_report.__rich__().plain
