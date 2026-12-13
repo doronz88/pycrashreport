@@ -38,7 +38,7 @@ from rich.console import Console
 from rich.text import Text
 
 from pycrashreport import server as _server
-from pycrashreport.exit_reason import ExitReason
+from pycrashreport.exit_reason import JETSAM_NAMESPACE, SUBCODES, ExitReason
 from pycrashreport.symbols import KernelSymbolChain, UserlandSymbolChain
 
 
@@ -75,6 +75,9 @@ STYLE_REGISTER = "cyan"
 STYLE_REGISTER_CONTROL = "bold magenta"
 STYLE_ZERO = "dim"
 STYLE_IDENTIFIER = "dim"
+
+#: Bytes in a megabyte
+MB = 2**20
 
 #: Registers that say where execution was, set apart from the general purpose ones.
 CONTROL_REGISTERS = frozenset({"pc", "lr", "sp", "fp", "rip", "rsp", "rbp"})
@@ -172,6 +175,44 @@ class PanickedThread:
     address: int
     backtrace: int
     tid: int
+
+
+@dataclass(frozen=True)
+class JetsamKill:
+    """A process jetsam killed, whose death made the kernel panic."""
+
+    name: str
+    pid: Optional[int] = None
+    #: Memory the process had reached when it was killed, ``None`` when the report does not tell
+    memory_bytes: Optional[int] = None
+    #: ``JETSAM_REASON_*`` of ``bsd/sys/kern_memorystatus.h``, ``None`` when the report does not tell
+    cause: Optional[int] = None
+
+    @property
+    def cause_name(self) -> Optional[str]:
+        if self.cause is None:
+            return None
+        return SUBCODES[JETSAM_NAMESPACE].get(self.cause)
+
+    @property
+    def cause_text(self) -> Optional[str]:
+        """The name of the cause, or its number when it has none here."""
+        if self.cause is None:
+            return None
+        return self.cause_name or f"cause {self.cause}"
+
+    @property
+    def process(self) -> str:
+        """The process as a panic names one: ``name[pid]``."""
+        return self.name if self.pid is None else f"{self.name}[{self.pid}]"
+
+    def __str__(self) -> str:
+        result = self.process
+        if self.memory_bytes is not None:
+            result += f" memory reached {self.memory_bytes / MB:,.1f} MB"
+        if self.cause_text is not None:
+            result += f" ({self.cause_text})"
+        return result
 
 
 @dataclass
@@ -1600,6 +1641,53 @@ class KernelModeCrashReport(StackshotReportBase):
         """Why the process ended whose exit made the kernel panic, when that is what happened."""
         return ExitReason.from_panic_string(self.panic_string)
 
+    #: As ``memorystatus_do_kill()`` of ``bsd/kern/kern_memorystatus.c`` writes it when asked to
+    #: panic on the jetsam of a process (boot-arg ``jetsam_proc_name_panic``)
+    _JETSAM_REQUESTED_PANIC = re.compile(
+        r"requested panic on jetsam of (.+) \(cause: (\d+) and footprint: (\d+) mb\)"
+    )
+    #: As ``proc_prepareexit()`` of ``bsd/kern/kern_exit.c`` names a process which may not exit
+    _EXITED_PROCESS = re.compile(r"(?:CS_KILLED)?\s*(.+)\[(\d+)\] exited -- ")
+
+    @cached_property
+    def jetsam_kill(self) -> Optional[JetsamKill]:
+        """The process whose jetsam made the kernel panic, when that is what happened."""
+        match = self._JETSAM_REQUESTED_PANIC.search(self.panic_string)
+        if match is not None:
+            # the kernel killed it, so the panicked task is not it
+            return JetsamKill(
+                name=match.group(1),
+                memory_bytes=int(match.group(3)) * MB,
+                cause=int(match.group(2)),
+            )
+        reason = self.exit_reason
+        if reason is None or reason.namespace != JETSAM_NAMESPACE:
+            return None
+        match = self._EXITED_PROCESS.match(self.panic_string.strip())
+        if match is not None:
+            name, pid = match.group(1), int(match.group(2))
+        else:
+            # initproc, which the panic does not name
+            name, pid = "launchd", 1
+        return JetsamKill(
+            name=name,
+            pid=pid,
+            memory_bytes=self._process_memory(pid),
+            cause=reason.subcode,
+        )
+
+    def _process_memory(self, pid: int) -> Optional[int]:
+        """Memory of a process at the panic: as the panic tells of the task which panicked, else
+        as the stackshot tells."""
+        task = self.panicked_task
+        if task is not None and task.pid == pid:
+            # the pages of the task's own map, 16K ones on arm64
+            page_size = (self.memory_status and self.memory_status.page_size) or 0x4000
+            return task.pages * page_size
+        # read raw, not through `processes`, which would name every frame of every thread
+        process = (self._report_field("processByPid") or {}).get(str(pid)) or {}
+        return process.get("residentMemoryBytes")
+
     @cached_property
     def panic_caller(self) -> Optional[int]:
         lines = self._panic_lines()
@@ -1762,6 +1850,20 @@ class KernelModeCrashReport(StackshotReportBase):
     def _render_details(self, text: Text) -> None:
         if self.panic_string:
             _render_field(text, "Panic", self.panic_string, STYLE_FAILURE)
+        if self.jetsam_kill:
+            # A detail of the panic, colored as the fields below: the failure itself is the line above
+            text.append("Jetsam: ", style=STYLE_LABEL)
+            kill = self.jetsam_kill
+            text.append(kill.process, style=STYLE_IMAGE)
+            if kill.memory_bytes is not None:
+                text.append(
+                    f" memory reached {kill.memory_bytes / MB:,.1f} MB",
+                    style=STYLE_DETAIL,
+                )
+            # The Exit reason line below names the cause, when the panic has an exit reason
+            if kill.cause_text is not None and self.exit_reason is None:
+                text.append(f" ({kill.cause_text})", style=STYLE_FAILURE)
+            text.append("\n")
         if self.registers:
             _render_registers(text, self.registers)
             for name, frame in self.register_frames:
