@@ -69,6 +69,9 @@ NAMESPACES: Dict[int, str] = {
     49: "RESOURCES/BOUNDS_SAFETY_SOFT_TRAP",
 }
 
+#: ``OS_REASON_JETSAM``
+JETSAM_NAMESPACE = 1
+
 #: ``JETSAM_REASON_*`` of ``bsd/sys/kern_memorystatus.h``
 _JETSAM = {
     0: "INVALID",

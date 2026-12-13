@@ -729,6 +729,107 @@ def test_panic_without_an_exit_reason():
     assert "Exit reason" not in force_reset_report().__rich__().plain
 
 
+def jetsam_panic_report(panic_lines, **fields) -> KernelModeCrashReport:
+    crash_report = get_crash_report_from_buf(
+        json.dumps({"bug_type": "210", "timestamp": "2026-11-19 18:35:27.00 +0200"})
+        + "\n"
+        + json.dumps(
+            {
+                "panicString": "panic(cpu 1 caller 0xfffffe0008cfbc9c): "
+                + "\n".join(panic_lines),
+                **fields,
+            }
+        ),
+        filename="panic-full.ips",
+    )
+    assert isinstance(crash_report, KernelModeCrashReport)
+    return crash_report
+
+
+def test_jetsam_of_a_process_which_may_not_exit_tells_its_memory_from_the_panicked_task():
+    crash_report = jetsam_panic_report(
+        [
+            " SpringBoard[34] exited -- exit reason namespace 1 subcode 0x7 description: none",
+            "Debugger message: panic",
+            "Panicked task 0xffffffe1a2b3c4d0: 81920 pages, 120 threads: pid 34: SpringBoard",
+        ],
+        memoryStatus={"pageSize": 16384},
+        processByPid={
+            "34": {"pid": 34, "procname": "SpringBoard", "residentMemoryBytes": 1}
+        },
+    )
+    jetsam = crash_report.jetsam_kill
+    assert jetsam.name == "SpringBoard"
+    assert jetsam.pid == 34
+    assert jetsam.memory_bytes == 81920 * 16384
+    assert jetsam.cause_name == "MEMORY_PERPROCESSLIMIT"
+    assert crash_report.__rich__().plain.splitlines()[3:5] == [
+        "Panic:  SpringBoard[34] exited -- exit reason namespace 1 subcode 0x7 description: none",
+        "Jetsam: SpringBoard[34] memory reached 1,280.0 MB",
+    ]
+
+
+def test_jetsam_of_a_process_the_panic_did_not_come_from_tells_its_memory_from_the_stackshot():
+    crash_report = jetsam_panic_report(
+        [
+            "CS_KILLED backboardd[70] exited -- exit reason namespace 1 subcode 0x2 description: none",
+            "Panicked task 0xffffffe1a2b3c4d0: 10 pages, 1 threads: pid 0: kernel_task",
+        ],
+        processByPid={
+            "70": {
+                "pid": 70,
+                "procname": "backboardd",
+                "residentMemoryBytes": 300 * 2**20,
+            }
+        },
+    )
+    assert (
+        str(crash_report.jetsam_kill)
+        == "backboardd[70] memory reached 300.0 MB (MEMORY_HIGHWATER)"
+    )
+
+
+def test_jetsam_of_initproc_names_launchd():
+    crash_report = jetsam_panic_report(
+        [" initproc exited -- exit reason namespace 1 subcode 0x4 description: none"]
+    )
+    assert str(crash_report.jetsam_kill) == "launchd[1] (MEMORY_VMPAGESHORTAGE)"
+    assert "\nJetsam: launchd[1]\n" in crash_report.__rich__().plain
+
+
+def test_requested_panic_on_jetsam_tells_the_footprint():
+    crash_report = jetsam_panic_report(
+        [
+            (
+                "memorystatus_do_kill(): requested panic on jetsam of mediaserverd "
+                "(cause: 7 and footprint: 512 mb)"
+            ),
+            "Panicked task 0xffffffe1a2b3c4d0: 10 pages, 1 threads: pid 0: kernel_task",
+        ]
+    )
+    jetsam = crash_report.jetsam_kill
+    assert jetsam.name == "mediaserverd"
+    assert jetsam.pid is None
+    assert jetsam.memory_bytes == 512 * 2**20
+    assert (
+        str(jetsam) == "mediaserverd memory reached 512.0 MB (MEMORY_PERPROCESSLIMIT)"
+    )
+    # no Exit reason line tells the cause of this panic, so the Jetsam line does
+    assert (
+        "\nJetsam: mediaserverd memory reached 512.0 MB (MEMORY_PERPROCESSLIMIT)\n"
+        in crash_report.__rich__().plain
+    )
+
+
+def test_panic_which_is_no_jetsam_has_none():
+    crash_report = panic_report_saying(
+        " logd[26046] exited -- exit reason namespace 2 subcode 0x6 description: none"
+    )
+    assert crash_report.jetsam_kill is None
+    assert "Jetsam" not in crash_report.__rich__().plain
+    assert force_reset_report().jetsam_kill is None
+
+
 def test_user_mode_tells_the_process_and_what_ended_it():
     crash_report = parse_report(
         REPORTS / "user_mode_crash_report_monterey_non_symbolicated.ips"
