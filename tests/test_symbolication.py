@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 from apple_symbols import DeviceSupportSymbols, KernelSymbols
-from apple_symbols.testing import build_fileset, build_macho
+from apple_symbols.testing import build_fileset, build_macho, build_shared_cache
 from typer.testing import CliRunner
 
 from pycrashreport import crash_report
@@ -410,6 +410,24 @@ def test_panic_without_the_panicked_thread():
     assert text_only.processes == []
     assert text_only.panicked_thread_frames == []
     assert "Panicked thread backtrace" not in text_only.__rich__().plain
+
+
+def test_device_support_whose_cache_was_not_split(
+    monkeypatch, symbols: DeviceSupportSymbols, tmp_path: Path
+):
+    # As downloaded from a device where no Xcode splits it: the cache, and none of its images
+    root = tmp_path / "Unsplit"
+    cache = root / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"
+    cache.parent.mkdir(parents=True)
+    libfoo = (symbols.root / "usr/lib/libfoo.dylib").read_bytes()
+    build_shared_cache(cache, SHARED_CACHE_BASE, {"/usr/lib/libfoo.dylib": libfoo})
+    monkeypatch.setattr(crash_report, "find_device_support_symbols", lambda *_: root)
+    report = panic_report()
+    try:
+        assert report.panicked_thread_frames[3].symbol == "bar"
+    finally:
+        # Windows does not delete a file which is mapped
+        report.device_support_symbols.close()
 
 
 def test_device_support_is_looked_up_by_device_and_build(

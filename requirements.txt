@@ -1,4 +1,4 @@
-apple-symbols[remote]>=0.0.5
+apple-symbols[remote]>=0.0.6
 rich
 symbolicator-server>=0.6.0
 typer
