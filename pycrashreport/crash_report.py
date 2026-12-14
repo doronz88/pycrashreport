@@ -27,11 +27,11 @@ from typing import (
 )
 
 from apple_symbols import (
-    DeviceSupportSymbols,
     KernelSymbolSource,
     SymbolImage,
     UserlandSymbolSource,
     find_device_support_symbols,
+    load_device_symbols,
 )
 from apple_symbols.remote import RemoteQuery
 from rich.console import Console
@@ -611,7 +611,8 @@ class CrashReportBase:
         """Symbols naming the userland frames the report left unnamed.
 
         Defaults to the Xcode DeviceSupport of the device and build the report came from, when
-        this host has it. Assign other symbols, or ``None`` for none, before reading any frames.
+        this host has it: the images its shared cache was split into, or the cache itself when
+        it was not split (which takes Xcode). Assign other symbols, or ``None`` for none, before reading any frames.
         """
         if not self.product_type or not self.build_version:
             return None
@@ -619,7 +620,7 @@ class CrashReportBase:
         if root is None:
             return None
         try:
-            return DeviceSupportSymbols.load(root)
+            return load_device_symbols(root)
         except OSError:
             return None
 
