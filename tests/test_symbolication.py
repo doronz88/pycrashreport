@@ -987,6 +987,49 @@ def test_spindump_frames_are_named(symbols: DeviceSupportSymbols):
     assert "Frames are named given" not in report.__rich__().plain
 
 
+def test_names_which_the_report_gave_are_demangled(monkeypatch: pytest.MonkeyPatch):
+    mangled = "_ZN14NWIOConnection27_startConnection_CompletionEv"
+    demangled = "NWIOConnection::_startConnection_Completion()"
+
+    def names() -> list:
+        spindump = SpindumpCrashReport._parse_frame(
+            1, f"{mangled} + 8 (libfoo.dylib + 780) [0x10]"
+        )
+        text = (
+            Path(__file__).parent / "user_mode_crash_report_ios14_symbolicated.ips"
+        ).read_text()
+        assert " main + " in text
+        text_report = get_crash_report_from_buf(
+            text.replace(" main + ", f" {mangled} + "), filename="a.ips"
+        )
+        text = (
+            Path(__file__).parent
+            / "user_mode_crash_report_monterey_non_symbolicated.ips"
+        ).read_text()
+        assert '"nanosleep"' in text
+        json_report = get_crash_report_from_buf(
+            text.replace('"nanosleep"', f'"{mangled}"'), filename="b.ips"
+        )
+        return [
+            spindump.symbol,
+            next(
+                frame.symbol
+                for frame in text_report.frames
+                if "NWIO" in (frame.symbol or "")
+            ),
+            next(
+                frame.symbol
+                for frame in json_report.frames
+                if "NWIO" in (frame.symbol or "")
+            ),
+        ]
+
+    monkeypatch.delenv("APPLE_SYMBOLS_DEMANGLE", raising=False)
+    assert names() == [demangled] * 3
+    monkeypatch.setenv("APPLE_SYMBOLS_DEMANGLE", "0")
+    assert names() == [mangled] * 3
+
+
 def test_cli_lists_the_call_tree_of_a_spindump_process(tmp_path: Path):
     report_file = tmp_path / "food.diskwrites_resource.ips"
     report_file.write_text(

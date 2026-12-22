@@ -136,6 +136,9 @@ stacks of every other thread it carries. Naming their frames takes symbols, thro
 pycrashreport panic-full.ips --kernelcache kernelcache.release.iphone17 --kernel-signatures symbolicator/kernel
 ```
 
+C++ names are demangled, those the report came with included. Set `APPLE_SYMBOLS_DEMANGLE=0` in the
+environment to get them as they are.
+
 ### From a symbolicator server
 
 A [symbolicator-server](https://github.com/netanelc305/symbolicator-server) holds the symbols of

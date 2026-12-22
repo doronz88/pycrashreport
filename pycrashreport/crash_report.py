@@ -30,6 +30,7 @@ from apple_symbols import (
     KernelSymbolSource,
     SymbolImage,
     UserlandSymbolSource,
+    demangle,
     find_device_support_symbols,
     load_device_symbols,
 )
@@ -809,6 +810,8 @@ class UserModeCrashReport(CrashReportBase):
                 named = self._symbolicate_json_frame(image, frame, innermost=not result)
                 if named is not None:
                     symbol, symbol_offset = named
+            else:
+                symbol = demangle(symbol)
             result.append(
                 Frame(
                     image_name=image.get("path"),
@@ -975,7 +978,7 @@ class UserModeCrashReport(CrashReportBase):
                         Frame(
                             image_name=splitted[1],
                             image_base=None,
-                            symbol=image_base,
+                            symbol=demangle(image_base),
                             image_offset=None,
                             symbol_offset=int(splitted[-1]),
                         )
@@ -2100,6 +2103,7 @@ class SpindumpCrashReport(StackshotReportBase):
         match = cls._FRAME.match(text)
         if match is None:
             return SpindumpFrame(count=count, note=text, kernel=kernel)
+        symbol = match.group("symbol")
         symbol_offset = match.group("symbol_offset")
         return SpindumpFrame(
             count=count,
@@ -2108,10 +2112,8 @@ class SpindumpCrashReport(StackshotReportBase):
             address=int(match.group("address"), 16),
             image=match.group("image"),
             image_offset=int(match.group("image_offset")),
-            symbol=match.group("symbol"),
-            symbol_offset=(
-                int(symbol_offset or 0) if match.group("symbol") is not None else None
-            ),
+            symbol=demangle(symbol) if symbol is not None else None,
+            symbol_offset=(int(symbol_offset or 0) if symbol is not None else None),
         )
 
     @classmethod
