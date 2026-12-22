@@ -555,7 +555,7 @@ class CrashReportBase:
     ) -> None:
         self.filename = filename
         #: URL of a symbolicator server (https://github.com/netanelc305/symbolicator-server) to
-        #: name frames with, ahead of the symbols of this host. Assign another, or ``None`` for
+        #: name the frames the symbols of this host do not. Assign another, or ``None`` for
         #: none, before reading any frames.
         self.symbol_server: Optional[str] = os.environ.get(SERVER_ENVVAR) or None
         self._data = data
@@ -636,18 +636,14 @@ class CrashReportBase:
     _server_symbols: Tuple[
         Optional[UserlandSymbolSource], Optional[KernelSymbolSource]
     ] = (None, None)
-    #: Whether frames are read only for the server's symbols to note what they are asked
-    _noting = False
 
     @cached_property
     def _userland_symbols(self) -> Optional[UserlandSymbolSource]:
-        """What names userland frames: the symbolicator server first, then this host."""
-        remote = self._server_symbols[0]
-        if self._noting:
-            return remote
-        sources: List[UserlandSymbolSource] = [] if remote is None else [remote]
-        if self.device_support_symbols is not None:
-            sources.append(self.device_support_symbols)
+        """What names userland frames: this host first, then the symbolicator server."""
+        host, remote = self.device_support_symbols, self._server_symbols[0]
+        sources: List[UserlandSymbolSource] = [] if host is None else [host]
+        if remote is not None:
+            sources.append(remote)
         if len(sources) > 1:
             return UserlandSymbolChain(sources)
         return sources[0] if sources else None
@@ -656,10 +652,8 @@ class CrashReportBase:
         self,
         userland: Optional[UserlandSymbolSource],
         kernel: Optional[KernelSymbolSource],
-        noting: bool = False,
     ) -> None:
         self._server_symbols = (userland, kernel)
-        self._noting = noting
         # what names frames is made of them
         for name in (
             "_userland_symbols",
@@ -673,22 +667,28 @@ class CrashReportBase:
         return RemoteQuery(client, self.product_type, self.build_version)
 
     def _named(self, read: Callable[[], _T]) -> _T:
-        """Read frames with ``read``, asking a symbolicator server for all their names at once.
+        """Read frames with ``read``, asking a symbolicator server for all the names this host lacks at once.
 
-        The frames are read twice then: once with symbols which only note what they are asked,
-        which the server is asked for in one request, and once to name them with its answer.
+        The frames are read twice then: once with symbols after those of this host which only note
+        what they are asked, which the server is asked for in one request, and once to name them
+        with its answer. The server is not connected to when they are asked nothing.
         """
-        client = self._symbol_client
-        if client is not None:
-            query = self._server_query(client)
+        if self.symbol_server:
+            query = self._server_query(None)
             symbols: tuple = (None, None)
-            self._set_server_symbols(query.userland, query.kernel, noting=True)
+            self._set_server_symbols(query.userland, query.kernel)
             try:
                 read()
-                symbols = _server.fetch(query)
+                if query.userland.noted or query.kernel.noted:
+                    self._note_host_kernel_images(query)
+                    query.client = self._symbol_client
+                    symbols = _server.fetch(query)
             finally:
                 self._set_server_symbols(*symbols)
         return read()
+
+    def _note_host_kernel_images(self, query: RemoteQuery) -> None:
+        """Let the server tell the kernelcache by the kernel images this host has symbols of, too."""
 
     def _symbolicate_user_frame(
         self, image: SymbolImage, offset: int, innermost: bool
@@ -1154,16 +1154,36 @@ class StackshotReportBase(ProcessesReport):
 
     @cached_property
     def _kernel_symbol_source(self) -> Optional[KernelSymbolSource]:
-        """What names kernel frames: the symbolicator server first, then this host."""
+        """What names kernel frames: this host first, then the symbolicator server."""
         remote = self._server_symbols[1]
-        if self._noting:
-            return remote
-        sources: List[KernelSymbolSource] = [] if remote is None else [remote]
-        if self.kernel_symbols is not None:
-            sources.append(self.kernel_symbols)
+        sources: List[KernelSymbolSource] = (
+            [] if self.kernel_symbols is None else [self.kernel_symbols]
+        )
+        if remote is not None:
+            if sources and remote.images and not self._shares_kernel_images(remote):
+                # the kernelcache of another build, which would misname the addresses of this one
+                sources.clear()
+            sources.append(remote)
         if len(sources) > 1:
             return KernelSymbolChain(sources)
         return sources[0] if sources else None
+
+    def _shares_kernel_images(self, remote: KernelSymbolSource) -> bool:
+        host = self.kernel_symbols
+        return host is not None and any(
+            host.image_by_uuid(image.uuid) is not None for image in remote.images
+        )
+
+    def _note_host_kernel_images(self, query: RemoteQuery) -> None:
+        # the images this host names are not asked for, but they are what tells the kernelcache
+        # of a report which does not
+        if (
+            query.kernel.noted
+            and query.kernelcache_uuid is None
+            and self.kernel_symbols is not None
+        ):
+            for image in self.kernel_symbols.images:
+                query.kernel.image_by_uuid(image.uuid)
 
     @property
     def kernelcache_uuid(self) -> Optional[str]:

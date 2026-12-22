@@ -149,13 +149,13 @@ host. Give its URL with `--server`, or once in `PYCRASHREPORT_SERVER`:
 pycrashreport panic-full.ips --server http://localhost:3993
 ```
 
-The server is asked first. Every frame it does not name is left to the symbols of this host, the
-DeviceSupport and `--kernelcache`, which also name everything when the server does not hold the
-build of the report. What the server could not help with is logged as a warning. A stackshot does
+The symbols of this host, the DeviceSupport and `--kernelcache`, go first. The server is asked only for
+the frames they do not name, and not at all when there are none. What the server could not help with is
+logged as a warning. A stackshot does
 not tell which kernelcache the device ran, so the server is asked for the one of its device and
 build which holds its kernel images.
 
-The names of all the frames of a report are asked for in one request, with the images they are in,
+The names of all those frames of a report are asked for in one request, with the images they are in,
 whatever the number of frames and images. That takes a symbolicator-server 0.6.0 or later.
 
 `PYCRASHREPORT_SERVER` goes for every report parsed from Python as well, whatever parses it.
