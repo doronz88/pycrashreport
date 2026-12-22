@@ -139,6 +139,9 @@ pycrashreport panic-full.ips --kernelcache kernelcache.release.iphone17 --kernel
 C++ names are demangled, those the report came with included. Set `APPLE_SYMBOLS_DEMANGLE=0` in the
 environment to get them as they are.
 
+Reading a DeviceSupport or a kernelcache for the first time takes a while, so what is read is kept in
+`$XDG_CACHE_HOME/apple-symbols`, `~/.cache/apple-symbols` when that is not set.
+
 ### From a symbolicator server
 
 A [symbolicator-server](https://github.com/netanelc305/symbolicator-server) holds the symbols of
