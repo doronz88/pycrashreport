@@ -373,14 +373,15 @@ def test_reports_ask_no_server_unless_given_one(server: list):
     assert server == []
 
 
-def test_host_symbols_name_what_the_server_does_not(
-    symbols: DeviceSupportSymbols, kernel_symbols: KernelSymbols
+def test_server_names_what_the_host_symbols_do_not(
+    tmp_path: Path, kernel_symbols: KernelSymbols
 ):
-    report = panic()
-    report.device_support_symbols = symbols
+    # the report does not tell its kernelcache: the images the host names tell the server
+    report = panic(None)
+    report.device_support_symbols = build_symbols(tmp_path / "foo", {"_foo": 0x100})
     report.kernel_symbols = kernel_symbols
     assert named(report.panicked_thread_frames[:5]) == [
-        ("com.apple.kernel", "_remote_panic", 0x10),
+        ("com.apple.kernel", "panic", 0x10),
         ("com.apple.driver.Foo", "Foo_start", 0x80),
         ("com.apple.kernel", None, None),
         ("libfoo.dylib", "remote_bar", 0x10),
@@ -388,6 +389,40 @@ def test_host_symbols_name_what_the_server_does_not(
     ]
     assert isinstance(report._userland_symbols, UserlandSymbolChain)
     assert isinstance(report._kernel_symbol_source, KernelSymbolChain)
+
+
+def test_server_is_not_connected_to_for_what_the_host_symbols_name(
+    symbols: DeviceSupportSymbols, server: list
+):
+    report = panic(server="http://other.invalid")
+    report.device_support_symbols = symbols
+    image = symbols.image_by_uuid(LIBFOO_UUID)
+    assert image is not None
+    assert report._named(
+        lambda: report._symbolicate_user_frame(image, 0x210, innermost=True)
+    ) == ("bar", 0x10)
+    assert server == []
+
+
+def test_kernelcache_of_another_build_does_not_name_the_frames_of_the_server(
+    tmp_path: Path,
+):
+    kernelcache = tmp_path / "other.kernelcache"
+    kernelcache.write_bytes(
+        build_macho(
+            "0" * 8 + "-0000-0000-0000-" + "2" * 12,
+            KERNEL_VMADDR,
+            0x10000,
+            {"_wrong": TEXT_EXEC + 0x100},
+            [TEXT_EXEC + 0x100],
+            text_exec=TEXT_EXEC,
+        )
+    )
+    report = panic()
+    report.kernel_symbols = KernelSymbols.load(kernelcache, index_dir=tmp_path / "i")
+    assert named(report.panicked_thread_frames[:1]) == [
+        ("com.apple.kernel", "_remote_panic", 0x10)
+    ]
 
 
 def test_host_symbols_name_a_build_the_server_does_not_hold(
